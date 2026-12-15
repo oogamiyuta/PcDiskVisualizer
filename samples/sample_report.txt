@@ -1,0 +1,12 @@
+容量見える化工房 サンプルレポート(架空データ)
+対象: C:\Sample\資料
+合計: 1.25 GB / 1,240ファイル
+
+[フォルダ容量ランキング]
+    820.00 MB  C:\Sample\資料\動画
+    310.00 MB  C:\Sample\資料\写真
+     96.00 MB  C:\Sample\資料\文書
+
+[大容量ファイル]
+    640.00 MB  C:\Sample\資料\動画\sample_movie.mp4
+    180.00 MB  C:\Sample\資料\動画\sample_clip.mp4
