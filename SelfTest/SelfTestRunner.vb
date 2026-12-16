@@ -19,6 +19,10 @@ Public Module SelfTestRunner
         Try
             BuildSampleTree(sampleRoot)
             TestScan(sampleRoot)
+            TestAsyncProgressAndCancel(sampleRoot)
+            TestTreemap(sampleRoot)
+            TestSafeSkip(sampleRoot, outputDir)
+            TestFileActions(outputDir)
             TestCsvAndFormat()
             TestSettings(outputDir)
             TestErrors(outputDir)
@@ -101,6 +105,199 @@ Public Module SelfTestRunner
         Check(ranking(0).Name = "動画", "フォルダランキング先頭は動画")
         Check(ranking.Any(Function(n) n.Name = "空フォルダ" AndAlso n.TotalSizeBytes = 0),
               "空フォルダは0バイトで含まれる")
+    End Sub
+
+    ''' <summary>ゴミ箱の偽実装: 一時フォルダへ移動するだけ(実ゴミ箱は使わない)。</summary>
+    Private Class FakeRecycleBin
+        Implements IRecycleBin
+        Public Property TrashDir As String = ""
+        Public Sub SendToRecycleBin(path As String) Implements IRecycleBin.SendToRecycleBin
+            Directory.CreateDirectory(TrashDir)
+            Dim dest = System.IO.Path.Combine(TrashDir, System.IO.Path.GetFileName(path))
+            If File.Exists(dest) Then File.Delete(dest)
+            File.Move(path, dest)
+        End Sub
+    End Class
+
+    Private Class CollectingProgress
+        Implements IProgress(Of ScanProgressInfo)
+        Public Property Reports As New List(Of ScanProgressInfo)
+        Public Sub Report(value As ScanProgressInfo) Implements IProgress(Of ScanProgressInfo).Report
+            SyncLock Reports
+                Reports.Add(value)
+            End SyncLock
+        End Sub
+    End Class
+
+    Private Sub TestAsyncProgressAndCancel(root As String)
+        Dim progress As New CollectingProgress()
+        Dim result = DiskScanner.ScanAsync(root, progress).GetAwaiter().GetResult()
+        Check(result.FileCount = 6, "非同期スキャンで6ファイル")
+        Check(progress.Reports.Count > 0, "進捗が報告される")
+        Dim last = progress.Reports(progress.Reports.Count - 1)
+        Check(last.FilesScanned = 6 AndAlso last.BytesScanned = 453500,
+              "最終進捗のファイル数/容量が一致")
+        Check(last.FoldersScanned >= 4, "進捗にフォルダ数が含まれる")
+
+        Dim threw As Boolean = False
+        Using cts As New Threading.CancellationTokenSource()
+            cts.Cancel()
+            Try
+                DiskScanner.Scan(root, CType(Nothing, Action(Of ScanProgressInfo)), cts.Token)
+            Catch ex As OperationCanceledException
+                threw = True
+            End Try
+        End Using
+        Check(threw, "キャンセル済みトークンで中止される")
+    End Sub
+
+    Private Sub TestTreemap(root As String)
+        Dim result = DiskScanner.Scan(root)
+        Dim items = TreemapLayout.Layout(result.RootNode, 800, 600)
+        Check(items.Count >= 2, $"ツリーマップ区画が作られる (実際{items.Count})")
+        Dim totalArea = items.Sum(Function(i) i.Area)
+        Check(Math.Abs(totalArea - 800 * 600) < 1.0,
+              $"区画面積の合計が矩形面積と一致 (実際{totalArea:0})")
+        Check(items(0).Name = "動画" AndAlso items(0).Share > 0.8,
+              "最大区画は動画フォルダで割合が大きい")
+        Check(items.Any(Function(i) i.IsOwnFiles), "直下ファイル区画がある")
+        Dim hit = TreemapLayout.HitTest(items,
+            items(0).X + items(0).Width / 2, items(0).Y + items(0).Height / 2)
+        Check(hit Is items(0), "クリック位置の区画を取得できる(掘り下げ用)")
+        Check(TreemapLayout.HitTest(items, -1, -1) Is Nothing, "範囲外は区画なし")
+        Check(items.All(Function(i) i.X >= -0.001 AndAlso i.Y >= -0.001 AndAlso
+                                   i.X + i.Width <= 800.001 AndAlso
+                                   i.Y + i.Height <= 600.001),
+              "全区画が矩形内に収まる")
+        ' 掘り下げ先(動画フォルダ)の内訳
+        Dim movie = result.RootNode.Children.First(Function(c) c.Name = "動画")
+        Dim childItems = TreemapLayout.Layout(movie, 400, 300)
+        Check(childItems.Any(Function(i) i.IsOwnFiles AndAlso i.SizeBytes = 300000),
+              "掘り下げ先で直下ファイル300000バイト")
+        Check(childItems.Any(Function(i) i.Node IsNot Nothing AndAlso
+                                         i.Node.Name = "サブ" AndAlso i.SizeBytes = 100000),
+              "掘り下げ先でサブフォルダ100000バイト")
+        ' 上限集約
+        Dim many As New FolderNode With {.Name = "root", .FullPath = "C:\Sample"}
+        For i = 1 To 20
+            many.Children.Add(New FolderNode With {
+                .Name = $"f{i}", .FullPath = $"C:\Sample\f{i}",
+                .TotalSizeBytes = 21000 - i * 1000})
+        Next
+        many.TotalSizeBytes = many.Children.Sum(Function(c) c.TotalSizeBytes)
+        Dim capped = TreemapLayout.Layout(many, 800, 600, maxItems:=5)
+        Check(capped.Count = 5 AndAlso capped.Any(Function(i) i.IsOther),
+              "上限を超えた分は「その他」に集約")
+        Dim emptyNode As New FolderNode With {.Name = "empty", .FullPath = "C:\Sample\empty"}
+        Check(TreemapLayout.Layout(emptyNode, 800, 600).Count = 0,
+              "容量0フォルダのツリーマップは空")
+    End Sub
+
+    Private Sub TestSafeSkip(root As String, outputDir As String)
+        Check(DiskScanner.IsCloudPlaceholder(CType(&H400000, FileAttributes)),
+              "RecallOnDataAccess属性はプレースホルダー判定")
+        Check(DiskScanner.IsCloudPlaceholder(CType(&H40000, FileAttributes)),
+              "RecallOnOpen属性はプレースホルダー判定")
+        Check(DiskScanner.IsCloudPlaceholder(
+                  FileAttributes.Offline Or FileAttributes.ReparsePoint),
+              "Offline+再解析ポイントはプレースホルダー判定")
+        Check(Not DiskScanner.IsCloudPlaceholder(FileAttributes.Normal),
+              "通常ファイルはプレースホルダーでない")
+        Check(Not DiskScanner.IsCloudPlaceholder(FileAttributes.Offline),
+              "Offline単独ではプレースホルダーにしない")
+        Check(DiskScanner.IsReparsePoint(FileAttributes.ReparsePoint),
+              "再解析ポイント判定")
+        Check(DiskScanner.ClassifySkip(New UnauthorizedAccessException()) =
+              SkipReason.AccessDenied, "アクセス拒否の分類")
+        Check(DiskScanner.ClassifySkip(New IOException()) = SkipReason.IoError,
+              "IOエラーの分類")
+        Check(DiskScanner.ClassifySkip(New DirectoryNotFoundException()) =
+              SkipReason.NotFound, "見つからない場合の分類")
+
+        ' ジャンクションを作って二重計上しないことを確認(ダミーツリー内のみ)
+        Dim junction = System.IO.Path.Combine(root, "動画リンク")
+        Dim target = System.IO.Path.Combine(root, "動画")
+        Dim created As Boolean = False
+        Try
+            Dim psi As New ProcessStartInfo("cmd.exe",
+                $"/c mklink /J ""{junction}"" ""{target}""") With {
+                .UseShellExecute = False, .CreateNoWindow = True,
+                .RedirectStandardOutput = True, .RedirectStandardError = True}
+            Using proc = Process.Start(psi)
+                proc.WaitForExit(10000)
+                created = Directory.Exists(junction)
+            End Using
+        Catch
+            created = False
+        End Try
+        If created Then
+            Try
+                Dim result = DiskScanner.Scan(root)
+                Check(result.TotalSizeBytes = 453500,
+                      $"ジャンクションを辿らず二重計上しない (実際{result.TotalSizeBytes})")
+                Check(result.Skipped.Any(Function(sk) sk.Reason = SkipReason.ReparsePoint),
+                      "ジャンクションが理由付きでスキップ記録される")
+                Dim summary = DiskScanner.SkippedSummary(result)
+                Check(summary.ContainsKey(SkipReason.ReparsePoint),
+                      "スキップ理由別集計")
+            Finally
+                ' ジャンクション自体だけ外す(実体は消さない)
+                Directory.Delete(junction, recursive:=False)
+            End Try
+        Else
+            Check(True, "ジャンクション作成不可のため実地確認を省略(判定ロジックは検証済み)")
+        End If
+    End Sub
+
+    Private Sub TestFileActions(outputDir As String)
+        Check(RecycleMover.ExplorerSelectArguments("C:\Sample Dir\a,b.txt") =
+              "/select,""C:\Sample Dir\a,b.txt""",
+              "エクスプローラー選択引数は空白/カンマでも引用される")
+        Dim threw As Boolean = False
+        Try
+            RecycleMover.ExplorerSelectArguments("")
+        Catch ex As ArgumentException
+            threw = True
+        End Try
+        Check(threw, "空パスのエクスプローラー引数は例外")
+
+        Dim workDir = System.IO.Path.Combine(outputDir, "recycle-test")
+        Directory.CreateDirectory(workDir)
+        Dim dummy1 = System.IO.Path.Combine(workDir, "dummy1.bin")
+        Dim dummy2 = System.IO.Path.Combine(workDir, "dummy2.bin")
+        WriteBytes(dummy1, 1000)
+        WriteBytes(dummy2, 2000)
+        Dim fake As New FakeRecycleBin With {
+            .TrashDir = System.IO.Path.Combine(outputDir, "fake-trash")}
+
+        threw = False
+        Try
+            RecycleMover.MoveToRecycleBin({dummy1}, fake, confirmed:=False)
+        Catch ex As InvalidOperationException
+            threw = True
+        End Try
+        Check(threw AndAlso File.Exists(dummy1),
+              "プレビュー確認なしではゴミ箱へ移動しない")
+
+        Dim missing = System.IO.Path.Combine(workDir, "missing.bin")
+        Dim moveResult = RecycleMover.MoveToRecycleBin(
+            {dummy1, dummy1, dummy2, missing}, fake, confirmed:=True)
+        Check(moveResult.MovedCount = 2, "確認後は2件移動(重複は1回だけ)")
+        Check(moveResult.FailedCount = 1, "存在しないファイルは失敗として記録")
+        Check(Not File.Exists(dummy1) AndAlso
+              File.Exists(System.IO.Path.Combine(fake.TrashDir, "dummy1.bin")),
+              "偽ゴミ箱へ移動し元に戻せる状態(実ゴミ箱は未使用)")
+
+        ' 移動後の容量再計算
+        Dim scanRoot = System.IO.Path.Combine(outputDir, "recalc-tree")
+        Directory.CreateDirectory(System.IO.Path.Combine(scanRoot, "sub"))
+        WriteBytes(System.IO.Path.Combine(scanRoot, "a.bin"), 3000)
+        WriteBytes(System.IO.Path.Combine(scanRoot, "sub", "b.bin"), 4000)
+        Dim scanned = DiskScanner.Scan(scanRoot)
+        Dim removed = DiskScanner.RemoveFiles(
+            scanned, {System.IO.Path.Combine(scanRoot, "sub", "b.bin")})
+        Check(removed = 1 AndAlso scanned.TotalSizeBytes = 3000 AndAlso
+              scanned.FileCount = 1, "移動後の合計容量が再計算される")
     End Sub
 
     Private Sub TestCsvAndFormat()

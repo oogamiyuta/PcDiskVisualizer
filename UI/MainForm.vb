@@ -25,6 +25,13 @@ Public Class MainForm
     Private _folderGrid As DataGridView
     Private _largeGrid As DataGridView
     Private _extGrid As DataGridView
+    Private _skippedGrid As DataGridView
+    Private _treemap As TreemapPanel
+    Private _treemapPathLabel As Label
+    Private _treemapUpButton As Button
+    Private _treemapStack As New List(Of FolderNode)
+    Private _progressBar As ProgressBar
+    Private _progressLabel As Label
     Private _cts As CancellationTokenSource
 
     Public Sub New()
@@ -93,6 +100,13 @@ Public Class MainForm
             .Font = New Drawing.Font(Font, Drawing.FontStyle.Bold),
             .Text = "未スキャン"}
 
+        _progressLabel = New Label With {
+            .Dock = DockStyle.Top, .AutoSize = True, .Padding = New Padding(12, 2, 8, 0),
+            .Visible = False}
+        _progressBar = New ProgressBar With {
+            .Dock = DockStyle.Top, .Height = 14, .Style = ProgressBarStyle.Marquee,
+            .MarqueeAnimationSpeed = 30, .Visible = False}
+
         Dim tabs As New TabControl With {.Dock = DockStyle.Fill}
 
         Dim folderTab As New TabPage("フォルダ容量")
@@ -106,10 +120,45 @@ Public Class MainForm
         folderTab.Controls.Add(split)
         tabs.TabPages.Add(folderTab)
 
+        Dim treemapTab As New TabPage("ツリーマップ")
+        Dim treemapHeader As New FlowLayoutPanel With {
+            .Dock = DockStyle.Top, .AutoSize = True, .WrapContents = True,
+            .Padding = New Padding(8, 4, 8, 2)}
+        _treemapUpButton = MakeButton("1つ上へ", AddressOf OnTreemapUp)
+        _treemapUpButton.Enabled = False
+        treemapHeader.Controls.Add(_treemapUpButton)
+        treemapHeader.Controls.Add(MakeButton("ルートへ戻る", AddressOf OnTreemapRoot))
+        _treemapPathLabel = New Label With {
+            .AutoSize = True, .Margin = New Padding(4, 8, 4, 0),
+            .Text = "区画をクリックするとそのフォルダへ掘り下げます。"}
+        treemapHeader.Controls.Add(_treemapPathLabel)
+        _treemap = New TreemapPanel With {.Dock = DockStyle.Fill}
+        AddHandler _treemap.ItemClicked, AddressOf OnTreemapItemClicked
+        AddHandler _treemap.ItemHovered, AddressOf OnTreemapItemHovered
+        treemapTab.Controls.Add(_treemap)
+        treemapTab.Controls.Add(treemapHeader)
+        tabs.TabPages.Add(treemapTab)
+
         Dim largeTab As New TabPage("大容量ファイル")
+        Dim largeHeader As New FlowLayoutPanel With {
+            .Dock = DockStyle.Top, .AutoSize = True, .WrapContents = True,
+            .Padding = New Padding(8, 4, 8, 2)}
+        largeHeader.Controls.Add(MakeButton("エクスプローラーで表示", AddressOf OnLargeExplorer))
+        largeHeader.Controls.Add(MakeButton("選択をゴミ箱へ(プレビュー確認)", AddressOf OnLargeRecycle))
+        largeHeader.Controls.Add(New Label With {
+            .AutoSize = True, .Margin = New Padding(4, 8, 4, 0),
+            .Text = "ダブルクリック/右クリックでも操作できます。複数選択可。"})
         _largeGrid = MakeGrid({"ファイル名", "サイズ", "更新日時", "パス"})
+        _largeGrid.MultiSelect = True
         AddHandler _largeGrid.CellDoubleClick, AddressOf OnLargeGridDoubleClick
+        Dim largeMenu As New ContextMenuStrip()
+        largeMenu.Items.Add("エクスプローラーで表示", Nothing,
+                            Sub(s2, e2) OnLargeExplorer(s2, e2))
+        largeMenu.Items.Add("選択をゴミ箱へ(プレビュー確認)", Nothing,
+                            Sub(s2, e2) OnLargeRecycle(s2, e2))
+        _largeGrid.ContextMenuStrip = largeMenu
         largeTab.Controls.Add(_largeGrid)
+        largeTab.Controls.Add(largeHeader)
         tabs.TabPages.Add(largeTab)
 
         Dim extTab As New TabPage("拡張子別")
@@ -117,12 +166,19 @@ Public Class MainForm
         extTab.Controls.Add(_extGrid)
         tabs.TabPages.Add(extTab)
 
+        Dim skippedTab As New TabPage("スキップ一覧")
+        _skippedGrid = MakeGrid({"理由", "パス", "詳細"})
+        skippedTab.Controls.Add(_skippedGrid)
+        tabs.TabPages.Add(skippedTab)
+
         Dim status As New StatusStrip()
         _statusLabel = New ToolStripStatusLabel With {.Spring = True,
                                                       .TextAlign = Drawing.ContentAlignment.MiddleLeft}
         status.Items.Add(_statusLabel)
 
         Controls.Add(tabs)
+        Controls.Add(_progressBar)
+        Controls.Add(_progressLabel)
         Controls.Add(_summaryLabel)
         Controls.Add(_editionNotice)
         Controls.Add(_extraToolbar)
@@ -194,20 +250,35 @@ Public Class MainForm
         End If
         _scanButton.Enabled = False
         _cancelButton.Enabled = True
+        _progressBar.Visible = True
+        _progressLabel.Visible = True
+        _progressLabel.Text = "スキャンを開始しています…"
         _cts = New CancellationTokenSource()
         Dim token = _cts.Token
         SetStatus($"スキャン中: {root}")
         Try
-            Dim progress As New Progress(Of Integer)(
-                Sub(n) SetStatus($"スキャン中: {root} ({n:N0}ファイル確認済み)"))
-            Dim result = Await Task.Run(
-                Function() DiskScanner.Scan(root, Sub(n) CType(progress, IProgress(Of Integer)).Report(n), token))
+            Dim progress As New Progress(Of ScanProgressInfo)(
+                Sub(info)
+                    _progressLabel.Text =
+                        $"スキャン中: {info.FilesScanned:N0}ファイル / " &
+                        $"{info.FoldersScanned:N0}フォルダ / " &
+                        $"{DiskScanner.FormatSize(info.BytesScanned)} / " &
+                        $"スキップ{info.SkippedCount:N0}件 / " &
+                        $"経過{info.Elapsed.TotalSeconds:0}秒  {info.CurrentPath}"
+                    SetStatus($"スキャン中: {root} ({info.FilesScanned:N0}ファイル確認済み)")
+                End Sub)
+            Dim result = Await DiskScanner.ScanAsync(root, progress, token)
             _scanResult = result
             _settings.LastFolder = root
             SaveSettings()
             RefreshAll()
-            Dim warn = If(result.Warnings.Count > 0,
-                          $" 読めなかった場所{result.Warnings.Count}件(リンク・権限など)は除いています。", "")
+            OnScanCompleted(result)
+            Dim warn = ""
+            If result.Skipped.Count > 0 Then
+                Dim parts = DiskScanner.SkippedSummary(result).
+                    Select(Function(kv) $"{New SkippedEntry With {.Reason = kv.Key}.ReasonLabel}{kv.Value}件")
+                warn = $" スキップ{result.Skipped.Count}件({String.Join("、", parts)})は「スキップ一覧」で確認できます。"
+            End If
             SetStatus($"スキャン完了: {result.FileCount:N0}ファイル / {DiskScanner.FormatSize(result.TotalSizeBytes)}。{warn}")
         Catch ex As OperationCanceledException
             SetStatus("スキャンを中止しました。")
@@ -218,8 +289,14 @@ Public Class MainForm
         Finally
             _scanButton.Enabled = True
             _cancelButton.Enabled = False
+            _progressBar.Visible = False
+            _progressLabel.Visible = False
             If _cts IsNot Nothing Then _cts.Dispose() : _cts = Nothing
         End Try
+    End Sub
+
+    ''' <summary>スキャン完了時の拡張点(有料版が履歴保存に使う)。</summary>
+    Protected Overridable Sub OnScanCompleted(result As ScanResult)
     End Sub
 
     Private Sub OnCancelClicked(sender As Object, e As EventArgs)
@@ -265,19 +342,109 @@ Public Class MainForm
         End Using
     End Sub
 
-    Private Sub OnLargeGridDoubleClick(sender As Object, e As DataGridViewCellEventArgs)
-        If e.RowIndex < 0 Then Return
-        Dim path = CStr(_largeGrid.Rows(e.RowIndex).Cells(3).Value)
-        Try
-            Dim dir = System.IO.Path.GetDirectoryName(path)
-            If Directory.Exists(dir) Then
-                Process.Start(New ProcessStartInfo("explorer.exe", $"/select,""{path}""") With {
-                    .UseShellExecute = True})
+    Private Function SelectedLargeFiles() As List(Of FileEntry)
+        Dim selected As New List(Of FileEntry)
+        For Each row As DataGridViewRow In _largeGrid.SelectedRows
+            Dim entry = TryCast(row.Tag, FileEntry)
+            If entry IsNot Nothing AndAlso Not selected.Contains(entry) Then
+                selected.Add(entry)
             End If
+        Next
+        If selected.Count = 0 AndAlso _largeGrid.CurrentRow IsNot Nothing Then
+            Dim entry = TryCast(_largeGrid.CurrentRow.Tag, FileEntry)
+            If entry IsNot Nothing Then selected.Add(entry)
+        End If
+        Return selected
+    End Function
+
+    Private Sub OnLargeExplorer(sender As Object, e As EventArgs)
+        Dim selected = SelectedLargeFiles()
+        If selected.Count = 0 Then
+            MessageBox.Show("ファイルを選んでください。", "容量見える化工房",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+        ShowInExplorer(selected(0).FullPath)
+    End Sub
+
+    Private Sub ShowInExplorer(path As String)
+        Try
+            Process.Start(New ProcessStartInfo(
+                "explorer.exe", RecycleMover.ExplorerSelectArguments(path)) With {
+                .UseShellExecute = True})
         Catch ex As Exception
             MessageBox.Show($"エクスプローラーで開けませんでした。{vbLf}{ex.Message}", "エラー",
                             MessageBoxButtons.OK, MessageBoxIcon.Error)
         End Try
+    End Sub
+
+    Private Sub OnLargeRecycle(sender As Object, e As EventArgs)
+        If Not EnsureScanned() Then Return
+        Dim selected = SelectedLargeFiles()
+        If selected.Count = 0 Then
+            MessageBox.Show("ゴミ箱へ移動するファイルを選んでください。", "容量見える化工房",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+        Using preview As New RecyclePreviewForm(selected)
+            If preview.ShowDialog(Me) = DialogResult.OK AndAlso
+               preview.Result IsNot Nothing AndAlso preview.Result.MovedCount > 0 Then
+                DiskScanner.RemoveFiles(_scanResult, preview.Result.MovedPaths)
+                RefreshAll()
+                SetStatus($"ゴミ箱へ移動しました: {preview.Result.MovedCount}件" &
+                          $"(失敗{preview.Result.FailedCount}件)。ゴミ箱から元に戻せます。")
+            End If
+        End Using
+    End Sub
+
+    Private Sub OnLargeGridDoubleClick(sender As Object, e As DataGridViewCellEventArgs)
+        If e.RowIndex < 0 Then Return
+        Dim entry = TryCast(_largeGrid.Rows(e.RowIndex).Tag, FileEntry)
+        If entry IsNot Nothing Then ShowInExplorer(entry.FullPath)
+    End Sub
+
+    ' ---------- ツリーマップ ----------
+
+    Private Sub OnTreemapItemClicked(item As TreemapItem)
+        If item Is Nothing OrElse item.Node Is Nothing Then
+            If item IsNot Nothing Then
+                SetStatus($"{item.Name}: {DiskScanner.FormatSize(item.SizeBytes)}" &
+                          "(集約区画のため掘り下げできません)")
+            End If
+            Return
+        End If
+        _treemapStack.Add(_treemap.CurrentNode)
+        ShowTreemapNode(item.Node)
+    End Sub
+
+    Private Sub OnTreemapItemHovered(item As TreemapItem)
+        If item Is Nothing Then Return
+        SetStatus($"{item.FullPath} : {DiskScanner.FormatSize(item.SizeBytes)}" &
+                  $" ({item.Share * 100:0.0}%)" &
+                  If(item.Node IsNot Nothing, " クリックで掘り下げ", ""))
+    End Sub
+
+    Private Sub OnTreemapUp(sender As Object, e As EventArgs)
+        If _treemapStack.Count = 0 Then Return
+        Dim parent = _treemapStack(_treemapStack.Count - 1)
+        _treemapStack.RemoveAt(_treemapStack.Count - 1)
+        ShowTreemapNode(parent)
+    End Sub
+
+    Private Sub OnTreemapRoot(sender As Object, e As EventArgs)
+        If _scanResult Is Nothing Then Return
+        _treemapStack.Clear()
+        ShowTreemapNode(_scanResult.RootNode)
+    End Sub
+
+    Private Sub ShowTreemapNode(node As FolderNode)
+        _treemap.CurrentNode = node
+        _treemapUpButton.Enabled = _treemapStack.Count > 0
+        If node IsNot Nothing Then
+            _treemapPathLabel.Text =
+                $"{node.FullPath} : {DiskScanner.FormatSize(node.TotalSizeBytes)}" &
+                " (区画クリックで掘り下げ)"
+        End If
     End Sub
 
     ' ---------- 表示更新 ----------
@@ -304,6 +471,9 @@ Public Class MainForm
         RefreshFolderGrid()
         RefreshLargeGrid()
         RefreshExtGrid()
+        RefreshSkippedGrid()
+        _treemapStack.Clear()
+        ShowTreemapNode(r.RootNode)
     End Sub
 
     Private Function BuildTreeNode(node As FolderNode, total As Long) As TreeNode
@@ -360,8 +530,9 @@ Public Class MainForm
         _largeGrid.Rows.Clear()
         If _scanResult Is Nothing Then Return
         For Each f In CurrentLargeFiles()
-            _largeGrid.Rows.Add(f.Name, DiskScanner.FormatSize(f.SizeBytes),
+            Dim idx = _largeGrid.Rows.Add(f.Name, DiskScanner.FormatSize(f.SizeBytes),
                                 f.LastWriteTime.ToString("yyyy-MM-dd HH:mm"), f.FullPath)
+            _largeGrid.Rows(idx).Tag = f
         Next
     End Sub
 
@@ -376,7 +547,19 @@ Public Class MainForm
         Next
     End Sub
 
+    Private Sub RefreshSkippedGrid()
+        _skippedGrid.Rows.Clear()
+        If _scanResult Is Nothing Then Return
+        For Each sk In _scanResult.Skipped.Take(1000)
+            _skippedGrid.Rows.Add(sk.ReasonLabel, sk.FullPath, sk.Detail)
+        Next
+        If _scanResult.Skipped.Count > 1000 Then
+            _skippedGrid.Rows.Add("", $"…ほか{_scanResult.Skipped.Count - 1000}件(先頭1000件を表示)", "")
+        End If
+    End Sub
+
     Private Sub OnFormClosingSave(sender As Object, e As FormClosingEventArgs)
+        If _cts IsNot Nothing Then _cts.Cancel()
         _settings.MinSizeMB = CDbl(_minSizeBox.Value)
         If _folderBox.Text.Trim() <> "" Then _settings.LastFolder = _folderBox.Text.Trim()
         SaveSettings()
