@@ -69,4 +69,23 @@ Public Module EditionGate
         End Get
     End Property
 
+
+    Public ReadOnly Property CanSafeCleanup As Boolean
+        Get
+            Return False
+        End Get
+    End Property
+
+    Public ReadOnly Property CanHashCache As Boolean
+        Get
+            Return False
+        End Get
+    End Property
+
+    Public ReadOnly Property CanGrowthHistory As Boolean
+        Get
+            Return False
+        End Get
+    End Property
+
 End Module
